@@ -1,0 +1,130 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+MOD_CLAMP = 10.0
+
+
+def _dlp_fused_forward(
+    x: torch.Tensor,
+    w_outer: torch.Tensor,
+    w_inner_A: torch.Tensor,
+    w_inner_B: torch.Tensor,
+    alpha: torch.Tensor,
+    bias: torch.Tensor | None,
+    r: int,
+    sanitize: bool,
+) -> torch.Tensor:
+    if sanitize:
+        x = torch.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
+
+    # 1. Fused GEMM: x hem w_outer hem A ile tek bir matris çarpımında işlenir.
+    #    Bellekten x'in iki kez okunmasını engeller.
+    A = w_inner_A[:r, :]
+    B = w_inner_B[:, :r]
+    out_features = w_outer.size(0)
+
+    w_fused = torch.cat((w_outer, A), dim=0)
+    fused_out = F.linear(x, w_fused)
+
+    base_output = fused_out[..., :out_features]
+    inner_step = fused_out[..., out_features:]
+
+    # 2. Modülasyon adımı: sayısal kararlılık için fp32'de hesaplanır,
+    #    ağır matris çarpımları mevcut AMP/bf16 hassasiyetinde kalır.
+    inner_raw = F.linear(inner_step, B)
+    if inner_raw.dtype != torch.float32:
+        inner_context = torch.tanh(inner_raw.float())
+        raw_mod = 1.0 + (alpha.float() / r) * inner_context
+        modulation = raw_mod.clamp(-MOD_CLAMP, MOD_CLAMP).to(base_output.dtype)
+    else:
+        inner_context = torch.tanh(inner_raw)
+        modulation = (1.0 + (alpha / r) * inner_context).clamp(-MOD_CLAMP, MOD_CLAMP)
+
+    output = base_output * modulation
+    if bias is not None:
+        output = output + bias
+    return output
+
+
+class DeepParameterLinearFast(nn.Module):
+    """
+    DLP v7.0 - Fused GEMM + torch.compile uyumlu, bf16/AMP dostu sürüm.
+    y = (x @ W_outer^T) * clamp(1 + (alpha / r) * tanh(x @ A^T @ B^T), -10, 10) + bias
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int = 8,
+        bias: bool = True,
+        sanitize: bool = False,
+        use_fused_gemm: bool = True,
+        device=None,
+        dtype=None,
+    ):
+        super().__init__()
+        if rank < 1:
+            raise ValueError("rank >= 1 olmali")
+        factory = {"device": device, "dtype": dtype}
+        self.in_features = in_features
+        self.out_features = out_features
+        self.rank = rank
+        self.active_rank = rank
+        self.sanitize = sanitize
+        self.use_fused_gemm = use_fused_gemm
+
+        self.w_outer = nn.Parameter(torch.empty(out_features, in_features, **factory))
+        self.w_inner_A = nn.Parameter(torch.empty(rank, in_features, **factory))
+        self.w_inner_B = nn.Parameter(torch.empty(out_features, rank, **factory))
+        self.alpha = nn.Parameter(torch.empty(out_features, **factory))
+        if bias:
+            self.bias = nn.Parameter(torch.empty(out_features, **factory))
+        else:
+            self.register_parameter("bias", None)
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        nn.init.kaiming_uniform_(self.w_outer, nonlinearity="linear")
+        nn.init.orthogonal_(self.w_inner_A)
+        nn.init.zeros_(self.w_inner_B)
+        nn.init.constant_(self.alpha, 0.1)
+        if self.bias is not None:
+            nn.init.zeros_(self.bias)
+
+    def set_active_rank(self, new_rank: int):
+        if new_rank > self.rank or new_rank < 1:
+            raise ValueError(f"Aktif rank 1 ile {self.rank} arasinda olmalidir!")
+        self.active_rank = new_rank
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        r = self.active_rank
+        if self.use_fused_gemm:
+            return _dlp_fused_forward(
+                x, self.w_outer, self.w_inner_A, self.w_inner_B,
+                self.alpha, self.bias, r, self.sanitize
+            )
+
+        # Alternatif: çok küçük batch'lerde cat maliyeti olursa ayrı çarpım yolu
+        if self.sanitize:
+            x = torch.nan_to_num(x, nan=0.0, posinf=1.0, neginf=-1.0)
+        A = self.w_inner_A[:r, :]
+        B = self.w_inner_B[:, :r]
+        base_output = F.linear(x, self.w_outer)
+        inner_step = F.linear(x, A)
+        inner_raw = F.linear(inner_step, B)
+        inner_context = torch.tanh(inner_raw.float())
+        modulation = (1.0 + (self.alpha.float() / r) * inner_context).clamp(-MOD_CLAMP, MOD_CLAMP)
+        output = base_output * modulation.to(base_output.dtype)
+        if self.bias is not None:
+            output = output + self.bias
+        return output
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"rank={self.rank}, active_rank={self.active_rank}, "
+            f"bias={self.bias is not None}, sanitize={self.sanitize}, "
+            f"use_fused_gemm={self.use_fused_gemm}"
+        )
